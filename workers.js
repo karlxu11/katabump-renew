@@ -1,6 +1,14 @@
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runDueSchedules(env, "Cloudflare Cron", new Date(event.scheduledTime)));
+    const renewalCron = "12 0 * * *";
+    const agentRouterCron = env.AGENTROUTER_CRON?.trim()
+      || (env.AGENTROUTER_GH_PAT?.trim() ? renewalCron : null);
+    if (event.cron === renewalCron) {
+      ctx.waitUntil(runDueSchedules(env, "Cloudflare Cron", new Date(event.scheduledTime)));
+    }
+    if (event.cron === agentRouterCron) {
+      ctx.waitUntil(triggerAgentRouterCheckIn(env));
+    }
   },
 
   async fetch(request, env) {
@@ -567,23 +575,10 @@ async function triggerGithubAction(env, source, accountIds) {
   }
 
   try {
-    const response = await fetch(`https://api.github.com/repos/${GH_USER}/${GH_REPO}/dispatches`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${GH_PAT}`,
-        Accept: "application/vnd.github+json",
-        "Content-Type": "application/json",
-        "User-Agent": "Cloudflare-Worker-Action-Trigger",
-      },
-      signal: AbortSignal.timeout(15000),
-      body: JSON.stringify({
-        event_type: env.GH_EVENT_TYPE || "cf_timer",
-        ...(accountIds ? { client_payload: { account_ids: accountIds } } : {}),
-      }),
+    await dispatchGithub(`/repos/${GH_USER}/${GH_REPO}/dispatches`, GH_PAT, {
+      event_type: env.GH_EVENT_TYPE || "cf_timer",
+      ...(accountIds ? { client_payload: { account_ids: accountIds } } : {}),
     });
-    if (!response.ok) {
-      throw new Error(`GitHub 触发失败 (${response.status}): ${(await response.text()).slice(0, 300)}`);
-    }
     const message = `✅ GitHub Actions 已触发\n仓库: ${GH_USER}/${GH_REPO}\n来源: ${source}\n账号: ${accountIds ? accountIds.length : "全部"}`;
     await sendTelegramMessage(TG_BOT_TOKEN, TG_CHAT_ID, message);
     return { dispatched: accountIds ? accountIds.length : "all", message };
@@ -591,6 +586,35 @@ async function triggerGithubAction(env, source, accountIds) {
     const message = `❌ Worker 内部错误: ${error.message}`;
     await sendTelegramMessage(TG_BOT_TOKEN, TG_CHAT_ID, message);
     throw error;
+  }
+}
+
+async function triggerAgentRouterCheckIn(env) {
+  const token = env.AGENTROUTER_GH_PAT?.trim();
+  if (!token) throw new Error("请为 AgentRouter 签到设置 AGENTROUTER_GH_PAT");
+
+  await dispatchGithub(
+    "/repos/karlxu11/AgentRouter-Check-in/actions/workflows/Checkin.yml/dispatches",
+    token,
+    { ref: "main" },
+  );
+  console.log("GitHub 已接受 AgentRouter 签到任务");
+}
+
+async function dispatchGithub(path, token, payload) {
+  const response = await fetch(`https://api.github.com${path}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "Content-Type": "application/json",
+      "User-Agent": "Cloudflare-Worker-Action-Trigger",
+    },
+    signal: AbortSignal.timeout(15000),
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw new Error(`GitHub 触发失败 (${response.status}): ${(await response.text()).slice(0, 300)}`);
   }
 }
 

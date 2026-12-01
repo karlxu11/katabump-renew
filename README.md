@@ -78,6 +78,16 @@ KV 是最终一致的，同一天的派发记录用于尽量避免重复运行�
 
 新增账号后需手动运行一次所有账号以初始化；删除或更换邮箱后，请在 KV 中删除旧账号的 `schedule:` 记录，避免继续派发已不存在的账号。未配置上述三个 Cloudflare Secrets 时，手动运行仍可正常使用，但不会初始化或更新 KV 计划。
 
+### AgentRouter 定时签到
+
+同一个 Worker 可以定时启动 `karlxu11/AgentRouter-Check-in` 的 `main` 分支上的 `Checkin.yml` 工作流。签到账号和通知配置使用目标仓库现有的 Actions Secrets。[签到工作流](https://github.com/karlxu11/AgentRouter-Check-in/blob/main/.github/workflows/Checkin.yml)
+
+1. 在 Cloudflare Worker 添加 Secret `AGENTROUTER_GH_PAT`。使用 fine-grained PAT，选中 `AgentRouter-Check-in` 仓库并授予 `Actions: Read and write`。[GitHub 派发接口权限](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+2. 如果由 Worker 统一调度签到，请在目标仓库的 `Checkin.yml` 中移除现有的 `on.schedule`，保留 `on.workflow_dispatch`，避免每天运行两次。[签到工作流](https://github.com/karlxu11/AgentRouter-Check-in/blob/main/.github/workflows/Checkin.yml)
+3. 部署新版 `workers.js`，使用同一个 `12 0 * * *` 触发器。每天**北京时间 08:12**，Worker 发起 AgentRouter 签到，同时检查 Katabump 到期账号。原来使用独立签到时间时，合并后可删除旧的签到 Cron 和 `AGENTROUTER_CRON` 变量。若仍需独立签到时间，将该 Cron 表达式同时配置为 Worker 触发器和 `AGENTROUTER_CRON`。[Cloudflare Cron 配置](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+
+Worker 日志会记录派发结果，实际签到结果可在目标仓库的 Actions 页面查看。[签到运行记录](https://github.com/karlxu11/AgentRouter-Check-in/actions/workflows/Checkin.yml)
+
 ━━━━━━━━━━━━━━━━━━━━━━
 ### VPNGate SOCKS5 代理
 
