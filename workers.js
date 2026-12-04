@@ -1,13 +1,13 @@
 export default {
   async scheduled(event, env, ctx) {
     const renewalCron = "12 0 * * *";
-    const agentRouterCron = env.AGENTROUTER_CRON?.trim()
-      || (env.AGENTROUTER_GH_PAT?.trim() ? renewalCron : null);
+    const agentRouterCron = env.AGENTROUTER_CRON?.trim() || renewalCron;
     if (event.cron === renewalCron) {
       ctx.waitUntil(runDueSchedules(env, "Cloudflare Cron", new Date(event.scheduledTime)));
+      ctx.waitUntil(triggerCheckInProject("anyrouter", env, "Cloudflare Cron", new Date(event.scheduledTime)));
     }
     if (event.cron === agentRouterCron) {
-      ctx.waitUntil(triggerAgentRouterCheckIn(env));
+      ctx.waitUntil(triggerCheckInProject("agentrouter", env, "Cloudflare Cron", new Date(event.scheduledTime)));
     }
   },
 
@@ -28,13 +28,14 @@ export default {
         return await triggerFromDashboard(request, env);
       }
       if (url.pathname === "/schedules" && request.method === "GET") {
-        const schedules = await listSchedules(env);
+        const now = Date.now();
+        const [schedules, projects] = await Promise.all([listSchedules(env), listCheckInProjects(env, now)]);
         // 浏览器显示控制台；原有脚本请求与显式 JSON 请求继续返回相同的数据格式。
         const format = url.searchParams.get("format");
         if (format === "html" || (format !== "json" && request.headers.get("Accept")?.includes("text/html"))) {
-          return schedulesResponse(schedules);
+          return schedulesResponse(schedules, now, projects);
         }
-        return jsonResponse({ schedules });
+        return jsonResponse({ schedules, projects });
       }
       if (url.pathname === "/" && request.method === "GET") {
         // all=1 用于首次初始化或手动强制处理所有账号。
@@ -52,6 +53,11 @@ export default {
 };
 
 const SCHEDULE_PREFIX = "schedule:";
+const CHECK_IN_PREFIX = "checkin:";
+const CHECK_IN_PROJECTS = [
+  { id: "agentrouter", name: "AgentRouter", repository: "AgentRouter-Check-in", workflow: "Checkin.yml" },
+  { id: "anyrouter", name: "AnyRouter", repository: "anyrouter-check-in", workflow: "checkin.yml" },
+];
 const BJ_OFFSET_MS = 8 * 60 * 60 * 1000;
 const ACCOUNT_DISPLAY_NAMES = new Map([
   ["a312dc8f3cf2cb5e4578d4abefa19f756c300973f6f5a56de5733881e031ccfb", "karlzhe"],
@@ -86,8 +92,15 @@ async function triggerFromDashboard(request, env) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return jsonResponse({ error: "请求内容必须是 JSON 对象" }, 400);
   }
-  if (Object.keys(body).some(key => key !== "account_id")) {
+  if (Object.keys(body).some(key => key !== "account_id" && key !== "project_id")) {
     return jsonResponse({ error: "请求包含不支持的字段" }, 400);
+  }
+  if (Object.hasOwn(body, "project_id")) {
+    if (Object.hasOwn(body, "account_id")) return jsonResponse({ error: "不能同时指定账号和签到项目" }, 400);
+    if (!CHECK_IN_PROJECTS.some(project => project.id === body.project_id)) {
+      return jsonResponse({ error: "未找到该签到项目" }, 404);
+    }
+    return jsonResponse(await triggerCheckInProject(body.project_id, env, "Schedule dashboard (manual)"), 202);
   }
   let accountIds;
   if (Object.hasOwn(body, "account_id")) {
@@ -184,7 +197,17 @@ function scheduleRow(schedule, index, now) {
   </tr>`;
 }
 
-function schedulesResponse(schedules, now = Date.now()) {
+function checkInProjectCard(project) {
+  const next = beijingParts(project.next_trigger_at);
+  const last = beijingParts(project.last_dispatched_at);
+  return `<article class="project-card" data-project-card="${project.id}">
+    <div class="project-card-heading"><div class="project-identity"><span class="project-logo">${project.id === "agentrouter" ? "AR" : "AY"}</span><div><h3>${project.name}</h3><p>${escapeHtml(project.repository)}</p></div></div><span class="badge waiting">${icon("clock")}每日签到</span></div>
+    <dl class="project-schedule"><div><dt>执行时间</dt><dd>${project.daily_time ? `每天 ${project.daily_time} <span class="muted">北京时间</span>` : `<code>${escapeHtml(project.cron)}</code> <span class="muted">UTC</span>`}</dd></div><div><dt>下次触发</dt><dd>${next ? `<time datetime="${project.next_trigger_at}">${next.date} ${next.time.slice(0, 5)}</time>` : '<span class="muted">按 Cron 计划执行</span>'}</dd></div><div><dt>最近派发</dt><dd>${last ? `<time datetime="${escapeHtml(project.last_dispatched_at)}">${last.date} ${last.time}</time>` : '<span class="muted">暂无派发记录</span>'}</dd></div></dl>
+    <div class="project-card-footer"><a class="project-actions-link" href="${project.actions_url}" target="_blank" rel="noopener noreferrer">运行记录 ${icon("arrow")}</a><button type="button" class="button trigger-account" data-trigger="" data-project="${project.id}" data-label="${project.name}" aria-label="立即触发 ${project.name} 签到" hidden>${icon("play")}<span>立即签到</span></button></div>
+  </article>`;
+}
+
+function schedulesResponse(schedules, now = Date.now(), projects = []) {
   const nonce = crypto.randomUUID().replaceAll("-", "");
   const counts = { waiting: 0, due: 0, unknown: 0 };
   const sorted = [...schedules].sort((left, right) =>
@@ -202,7 +225,7 @@ function schedulesResponse(schedules, now = Date.now()) {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
-  <title>续期计划 · Katabump</title>
+  <title>续期与签到计划 · Katabump</title>
   <style nonce="${nonce}">
     :root { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #243b35; background: #f5f7f5; font-synthesis: none; -webkit-font-smoothing: antialiased; --green: #24644d; --muted: #687b70; --border: #e4eae5; }
     * { box-sizing: border-box; }
@@ -251,6 +274,27 @@ function schedulesResponse(schedules, now = Date.now()) {
     .trigger-feedback p { margin: 6px 0 0; font-size: 12px; line-height: 1.8; }
     .trigger-feedback a { display: inline-block; margin-top: 7px; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
     .hero-actions { display: flex; gap: 10px; }
+    .projects-section { margin-bottom: 28px; }
+    .projects-heading { display: flex; align-items: center; gap: 9px; margin: 0 0 14px; }
+    .projects-heading p { margin: 0 0 0 auto; font-size: 11px; color: var(--muted); }
+    .projects-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .project-card { min-width: 0; padding: 23px 24px 20px; border: 1px solid var(--border); border-radius: 14px; background: #fff; }
+    .project-card-heading, .project-identity, .project-card-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .project-identity { justify-content: flex-start; min-width: 0; }
+    .project-logo { display: grid; place-items: center; width: 39px; height: 39px; flex-shrink: 0; border-radius: 11px; color: var(--green); background: #edf3e9; font-size: 12px; font-weight: 700; }
+    .project-card:nth-child(2) .project-logo { color: #607d96; background: #eff3f8; }
+    .project-card h3 { margin: 0; font-size: 15px; font-weight: 650; }
+    .project-identity p { margin: 5px 0 0; font-size: 10px; color: var(--muted); overflow-wrap: anywhere; }
+    .project-card-heading .badge { gap: 5px; font-size: 10px; }
+    .project-card-heading .badge .icon { width: 12px; height: 12px; }
+    .project-schedule { margin: 22px 0 20px; }
+    .project-schedule > div { display: flex; justify-content: space-between; gap: 12px; margin-top: 12px; font-size: 12px; }
+    .project-schedule dt { color: var(--muted); white-space: nowrap; }
+    .project-schedule dd { margin: 0; text-align: right; }
+    .project-schedule time { font-size: 12px; }
+    .project-card-footer { padding-top: 16px; border-top: 1px solid #edf0eb; }
+    .project-actions-link { color: #5f7c64; font-size: 11px; }
+    .project-actions-link .icon { width: 13px; height: 13px; }
     .stats { display: grid; grid-template-columns: 1fr 1fr 1.18fr; gap: 20px; margin: 0 0 28px; }
     .stat { position: relative; padding: 25px 26px 22px; border: 1px solid var(--border); border-radius: 14px; background: #fff; box-shadow: 0 2px 3px #243b3502; }
     .stat-label { justify-content: space-between; gap: 12px; color: #687b70; font-size: 13px; }
@@ -354,27 +398,33 @@ function schedulesResponse(schedules, now = Date.now()) {
       td:nth-child(6) { grid-column: 1 / -1; grid-row: 4; }
       td:nth-child(6)::before { display: none; }
       .trigger-account { width: 100%; padding: 11px; }
+      .projects-grid { grid-template-columns: 1fr; gap: 12px; }
+      .project-card { padding: 20px 18px 16px; }
+      .projects-heading { flex-wrap: wrap; }
+      .projects-heading p { flex-basis: 100%; margin: 0; font-size: 10px; }
+      .project-card-footer .trigger-account { width: auto; padding: 9px 14px; }
     }
     @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
   </style>
 </head>
 <body>
   <header class="topbar"><div class="shell topbar-inner">
-    <div class="brand"><div class="brand-lockup"><span class="brand-mark">${icon("layers")}</span><span class="brand-name">katabump<span class="text-green">.</span></span></div><span class="brand-divider"></span><span class="brand-context">自动续期工作台</span></div>
+    <div class="brand"><div class="brand-lockup"><span class="brand-mark">${icon("layers")}</span><span class="brand-name">katabump<span class="text-green">.</span></span></div><span class="brand-divider"></span><span class="brand-context">续期与签到工作台</span></div>
     <div class="topbar-status"><span class="status-dot"></span>自动调度 · 每日检查</div>
   </div></header>
   <main class="shell">
-    <nav class="breadcrumb" aria-label="当前位置"><span>工作台</span>${icon("chevron")}<span>续期计划</span></nav>
+    <nav class="breadcrumb" aria-label="当前位置"><span>工作台</span>${icon("chevron")}<span>任务计划</span></nav>
     <section class="hero" aria-labelledby="page-title">
-      <div><p class="eyebrow">RENEWAL SCHEDULE</p><h1 id="page-title">让每一次续期，<br class="sr-only">都有安排<span class="text-green">。</span></h1><p class="description">所有账号的续期计划，一目了然。到期后自动触发，省心一点。</p></div>
-      <div class="hero-actions"><a class="button button-secondary" id="json-link" href="" hidden>${icon("code")}JSON 数据</a><a class="button" href="">${icon("refresh")}<span>刷新计划</span></a><button type="button" class="button button-primary" data-trigger="" data-label="全部账号" hidden>${icon("play")}<span>立即触发全部</span></button></div>
+      <div><p class="eyebrow">RENEWAL & CHECK-IN</p><h1 id="page-title">续期与签到，<br class="sr-only">都有安排<span class="text-green">。</span></h1><p class="description">管理账号续期与每日签到，按计划自动执行。</p></div>
+      <div class="hero-actions"><a class="button button-secondary" id="json-link" href="" hidden>${icon("code")}JSON 数据</a><a class="button" href="">${icon("refresh")}<span>刷新计划</span></a><button type="button" class="button button-primary" data-trigger="" data-label="全部续期账号" hidden>${icon("play")}<span>触发全部续期</span></button></div>
     </section>
     <div class="trigger-feedback" id="trigger-feedback" role="status" aria-live="polite" hidden>${icon("info")}<div><strong id="trigger-title"></strong><p id="trigger-detail"></p><a id="actions-link" href="" target="_blank" rel="noopener noreferrer" hidden>查看 GitHub Actions 运行记录 ↗</a></div></div>
     <dl class="stats" aria-label="计划概览">
       <div class="stat"><dt class="stat-label">管理中的账号<span class="stat-icon">${icon("users")}</span></dt><dd>${schedules.length}<span class="unit">个</span></dd><p class="stat-note">${counts.waiting} 个计划中${counts.unknown ? ` · ${counts.unknown} 个待初始化` : schedules.length ? " · 续期计划已同步" : " · 等待首次同步"}</p></div>
       <div class="stat"><dt class="stat-label">已到期 · 待触发<span class="stat-icon">${icon("clock")}</span></dt><dd>${counts.due}<span class="unit">个</span></dd><p class="stat-note">${counts.due ? "等待定时检查或计划回写" : "暂时没有到期的续期计划"}</p></div>
-      <div class="stat stat-next"><dt class="stat-label">下一次计划触发<span class="stat-icon">${icon("calendar")}</span></dt><dd>${next ? `${next.date.slice(5).replace("-", " / ")}<span class="next-time">${next.time.slice(0, 5)}</span>` : '<span class="next-time">暂无后续计划</span>'}</dd><p class="stat-note">${next ? `${relativeTime(nextSchedule.next_trigger_at, now)} · 北京时间` : "账号初始化后将自动显示"}</p></div>
+      <div class="stat stat-next"><dt class="stat-label">下一次续期触发<span class="stat-icon">${icon("calendar")}</span></dt><dd>${next ? `${next.date.slice(5).replace("-", " / ")}<span class="next-time">${next.time.slice(0, 5)}</span>` : '<span class="next-time">暂无后续计划</span>'}</dd><p class="stat-note">${next ? `${relativeTime(nextSchedule.next_trigger_at, now)} · 北京时间` : "账号初始化后将自动显示"}</p></div>
     </dl>
+    <section class="projects-section" aria-labelledby="projects-heading"><div class="projects-heading"><h2 id="projects-heading">每日签到项目</h2><span class="count-pill">${projects.length}</span><p>签到结果以 GitHub Actions 运行记录为准。</p></div><div class="projects-grid">${projects.map(checkInProjectCard).join("")}</div></section>
     <section class="panel" aria-labelledby="schedule-heading">
       <div class="panel-header"><div><div class="table-title"><h2 id="schedule-heading">账号续期计划</h2><span class="count-pill">${schedules.length}</span></div><p class="panel-description">每个账号独立调度，按下次触发时间排序</p></div><span class="zone">${icon("clock")}北京时间 · UTC+8</span></div>
       <div class="table-tools" id="table-tools" hidden>
@@ -382,7 +432,7 @@ function schedulesResponse(schedules, now = Date.now()) {
         <label class="search">${icon("search")}<span class="sr-only">搜索账号名称或标识</span><input id="account-search" type="search" placeholder="搜索账号名称或标识…" autocomplete="off" spellcheck="false"></label>
       </div>
       <div class="table-scroll"><table aria-labelledby="schedule-heading"><thead><tr><th scope="col">账号标识</th><th scope="col">调度状态</th><th scope="col">可续期日期</th><th scope="col">下次触发</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead><tbody id="schedule-rows">${sorted.map((schedule, index) => scheduleRow(schedule, index, now)).join("")}</tbody></table></div>
-      <div class="empty-state" id="empty-state"${schedules.length ? " hidden" : ""}>${icon("inbox")}<h3 id="empty-title">还没有续期计划</h3><p id="empty-description">点击“立即触发全部”或手动运行 GitHub Actions，<br>即可初始化账号并在这里查看计划。</p></div>
+      <div class="empty-state" id="empty-state"${schedules.length ? " hidden" : ""}>${icon("inbox")}<h3 id="empty-title">还没有续期计划</h3><p id="empty-description">点击“触发全部续期”或手动运行 GitHub Actions，<br>即可初始化账号并在这里查看计划。</p></div>
       <div class="panel-footer"><span id="result-count" role="status">共 <strong>${schedules.length}</strong> 个账号</span><span class="legend"><span class="status-dot"></span>计划随续期结果更新</span></div>
     </section>
     <aside class="notice" aria-label="调度说明">${icon("info")}<p><strong>计划会自己往前走。</strong> 到期账号将在下一次定时检查时尝试触发，续期后自动更新下一次计划。<br>“立即触发”会跳过计划时间，提交续期任务；实际开始时间由 GitHub Actions 排队情况决定。状态按计划时间计算，数据同步可能有短暂延迟。</p></aside>
@@ -438,11 +488,12 @@ function schedulesResponse(schedules, now = Date.now()) {
           updateTriggerButtons();
           const label = button.querySelector('span');
           const originalLabel = label.textContent;
+          const taskName = button.dataset.project ? '签到' : '续期';
           label.textContent = '提交中…';
           button.setAttribute('aria-busy', 'true');
           feedback.hidden = false;
           feedback.classList.remove('error');
-          triggerTitle.textContent = '正在提交 ' + button.dataset.label + ' 的续期任务…';
+          triggerTitle.textContent = '正在提交 ' + button.dataset.label + ' 的' + taskName + '任务…';
           triggerDetail.textContent = '请稍候，提交结果会显示在这里。';
           actionsLink.hidden = true;
           feedback.scrollIntoView({ block: 'nearest' });
@@ -456,14 +507,14 @@ function schedulesResponse(schedules, now = Date.now()) {
             if (key) headers.Authorization = 'Bearer ' + key;
             const response = await fetch(triggerUrl, {
               method: 'POST', headers, signal: controller.signal,
-              body: JSON.stringify(button.dataset.trigger ? { account_id: button.dataset.trigger } : {}),
+              body: JSON.stringify(button.dataset.project ? { project_id: button.dataset.project } : button.dataset.trigger ? { account_id: button.dataset.trigger } : {}),
             });
             if (response.status === 401) throw new Error('认证已失效，请使用有效的访问链接重新打开页面。');
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || '提交失败，请稍后重试。');
             submitted = true;
-            triggerTitle.textContent = button.dataset.label + '：续期任务已提交';
-            triggerDetail.textContent = 'GitHub Actions 将尽快运行。完成后刷新计划查看更新时间；任务提交不代表续期已经完成。';
+            triggerTitle.textContent = button.dataset.label + '：' + taskName + '任务已提交';
+            triggerDetail.textContent = 'GitHub Actions 将尽快运行。可查看运行记录，或稍后刷新页面；任务提交不代表执行已经完成。';
             actionsLink.href = result.actions_url;
             actionsLink.hidden = false;
             label.textContent = '已触发';
@@ -569,13 +620,14 @@ async function runDueSchedules(env, source, now = new Date()) {
 }
 
 async function triggerGithubAction(env, source, accountIds) {
-  const { GH_PAT, GH_USER, GH_REPO, TG_BOT_TOKEN, TG_CHAT_ID } = env;
-  if (!GH_PAT || !GH_USER || !GH_REPO) {
+  const { GH_USER, GH_REPO, TG_BOT_TOKEN, TG_CHAT_ID } = env;
+  const token = env.GH_PAT?.trim();
+  if (!token || !GH_USER || !GH_REPO) {
     throw new Error("Worker 配置缺失: 请设置 GH_PAT / GH_USER / GH_REPO");
   }
 
   try {
-    await dispatchGithub(`/repos/${GH_USER}/${GH_REPO}/dispatches`, GH_PAT, {
+    await dispatchGithub(`/repos/${GH_USER}/${GH_REPO}/dispatches`, token, {
       event_type: env.GH_EVENT_TYPE || "cf_timer",
       ...(accountIds ? { client_payload: { account_ids: accountIds } } : {}),
     });
@@ -589,16 +641,61 @@ async function triggerGithubAction(env, source, accountIds) {
   }
 }
 
-async function triggerAgentRouterCheckIn(env) {
-  const token = env.AGENTROUTER_GH_PAT?.trim();
-  if (!token) throw new Error("请为 AgentRouter 签到设置 AGENTROUTER_GH_PAT");
+function checkInCron(project, env) {
+  return project.id === "agentrouter" ? env.AGENTROUTER_CRON?.trim() || "12 0 * * *" : "12 0 * * *";
+}
 
-  await dispatchGithub(
-    "/repos/karlxu11/AgentRouter-Check-in/actions/workflows/Checkin.yml/dispatches",
-    token,
-    { ref: "main" },
-  );
-  console.log("GitHub 已接受 AgentRouter 签到任务");
+function dailyCronTime(cron, now) {
+  const match = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*$/.exec(cron);
+  if (!match || Number(match[1]) > 59 || Number(match[2]) > 23) return null;
+  const day = 86400000;
+  let next = Math.floor(now / day) * day + (Number(match[2]) * 60 + Number(match[1])) * 60000;
+  if (next <= now) next += day;
+  return { next: new Date(next).toISOString(), time: beijingParts(next).time.slice(0, 5) };
+}
+
+async function listCheckInProjects(env, now) {
+  return Promise.all(CHECK_IN_PROJECTS.map(async project => {
+    const cron = checkInCron(project, env);
+    const daily = dailyCronTime(cron, now);
+    const receipt = await env.RENEW_KV.get(`${CHECK_IN_PREFIX}${project.id}`, "json");
+    return {
+      ...project, cron, daily_time: daily?.time ?? null, next_trigger_at: daily?.next ?? null,
+      last_dispatched_at: Number.isFinite(timestamp(receipt?.last_dispatched_at)) ? receipt.last_dispatched_at : null,
+      actions_url: `https://github.com/karlxu11/${project.repository}/actions/workflows/${project.workflow}`,
+    };
+  }));
+}
+
+async function triggerCheckInProject(projectId, env, source, now = new Date()) {
+  const project = CHECK_IN_PROJECTS.find(item => item.id === projectId);
+  if (!project) throw new Error("未找到该签到项目");
+  await triggerCheckInWorkflow(project.name, project.repository, project.workflow, env.GH_PAT?.trim());
+  if (env.RENEW_KV) {
+    try {
+      await env.RENEW_KV.put(`${CHECK_IN_PREFIX}${project.id}`, JSON.stringify({
+        last_dispatched_at: now.toISOString(), source,
+      }));
+    } catch {
+      // GitHub 已接受任务，不能因记录失败让页面误报派发失败并引导重复触发。
+      console.log(`${project.name} 签到已派发，但最近派发时间记录失败`);
+    }
+  }
+  return {
+    dispatched: 1, message: `${project.name} 签到任务已提交`,
+    actions_url: `https://github.com/karlxu11/${project.repository}/actions/workflows/${project.workflow}`,
+  };
+}
+
+async function triggerCheckInWorkflow(name, repository, workflow, token) {
+  if (!token) throw new Error(`请为 ${name} 签到设置 GH_PAT`);
+
+  try {
+    await dispatchGithub(`/repos/karlxu11/${repository}/actions/workflows/${workflow}/dispatches`, token, { ref: "main" });
+  } catch (error) {
+    throw new Error(`${name} 签到派发失败: ${error.message}`, { cause: error });
+  }
+  console.log(`GitHub 已接受 ${name} 签到任务`);
 }
 
 async function dispatchGithub(path, token, payload) {

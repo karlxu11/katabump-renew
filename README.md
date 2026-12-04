@@ -38,7 +38,7 @@
 
    | 名称 | 说明 |
    |------|------|
-   | `GH_PAT` | GitHub PAT；fine-grained token 需要该仓库的 `Contents: Read and write`，classic token 需要 `repo` scope（[权限说明](https://docs.github.com/en/rest/repos/repos#create-a-repository-dispatch-event)） |
+   | `GH_PAT` | 三项任务共用的 GitHub PAT。使用 fine-grained PAT 时选中三个目标仓库，并授予 `Contents: Read and write` 和 `Actions: Read and write`。使用 classic PAT 时需要 `repo` scope。[续期派发权限](https://docs.github.com/en/rest/repos/repos#create-a-repository-dispatch-event) · [签到派发权限](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) |
    | `GH_USER` | 仓库所属用户或组织 |
    | `GH_REPO` | 仓库名称，不含 `.git` |
    | `AUTH_KEY` | 自行生成的认证密钥，仅用于 Worker 的手动操作和计划查询，不需要放入 GitHub Secrets |
@@ -78,15 +78,18 @@ KV 是最终一致的，同一天的派发记录用于尽量避免重复运行�
 
 新增账号后需手动运行一次所有账号以初始化；删除或更换邮箱后，请在 KV 中删除旧账号的 `schedule:` 记录，避免继续派发已不存在的账号。未配置上述三个 Cloudflare Secrets 时，手动运行仍可正常使用，但不会初始化或更新 KV 计划。
 
-### AgentRouter 定时签到
+### AgentRouter 和 AnyRouter 定时签到
 
-同一个 Worker 可以定时启动 `karlxu11/AgentRouter-Check-in` 的 `main` 分支上的 `Checkin.yml` 工作流。签到账号和通知配置使用目标仓库现有的 Actions Secrets。[签到工作流](https://github.com/karlxu11/AgentRouter-Check-in/blob/main/.github/workflows/Checkin.yml)
+部署新版 `workers.js` 后，现有 `12 0 * * *` 触发器每天**北京时间 08:12**检查 Katabump 到期账号，并用同一个 `GH_PAT` 派发两个签到工作流。GitHub 接受派发后，Worker 记录日志，签到结果可在各仓库的 Actions 页面查看。[Cloudflare Cron 配置](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 
-1. 在 Cloudflare Worker 添加 Secret `AGENTROUTER_GH_PAT`。使用 fine-grained PAT，选中 `AgentRouter-Check-in` 仓库并授予 `Actions: Read and write`。[GitHub 派发接口权限](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
-2. 如果由 Worker 统一调度签到，请在目标仓库的 `Checkin.yml` 中移除现有的 `on.schedule`，保留 `on.workflow_dispatch`，避免每天运行两次。[签到工作流](https://github.com/karlxu11/AgentRouter-Check-in/blob/main/.github/workflows/Checkin.yml)
-3. 部署新版 `workers.js`，使用同一个 `12 0 * * *` 触发器。每天**北京时间 08:12**，Worker 发起 AgentRouter 签到，同时检查 Katabump 到期账号。原来使用独立签到时间时，合并后可删除旧的签到 Cron 和 `AGENTROUTER_CRON` 变量。若仍需独立签到时间，将该 Cron 表达式同时配置为 Worker 触发器和 `AGENTROUTER_CRON`。[Cloudflare Cron 配置](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+- AgentRouter 使用 `main` 分支的 `Checkin.yml`，账号和通知继续使用该仓库的 Actions Secrets。[工作流](https://github.com/karlxu11/AgentRouter-Check-in/blob/main/.github/workflows/Checkin.yml) · [运行记录](https://github.com/karlxu11/AgentRouter-Check-in/actions/workflows/Checkin.yml)
+- AnyRouter 使用 `main` 分支的 `checkin.yml`，签到账号由 `CHECKIN_ACCOUNTS` 配置。[工作流](https://github.com/karlxu11/anyrouter-check-in/blob/main/.github/workflows/checkin.yml) · [运行记录](https://github.com/karlxu11/anyrouter-check-in/actions/workflows/checkin.yml)
 
-Worker 日志会记录派发结果，实际签到结果可在目标仓库的 Actions 页面查看。[签到运行记录](https://github.com/karlxu11/AgentRouter-Check-in/actions/workflows/Checkin.yml)
+`/schedules` 页面中的“每日签到项目”显示这两个项目的执行时间、下次触发时间和运行记录入口，不依赖 Katabump 的 `schedule:` 账号记录。每个项目可通过“立即签到”单独提交任务；`POST /trigger` 的请求体为 `{"project_id":"agentrouter"}` 或 `{"project_id":"anyrouter"}`，不能同时指定 `account_id`。页面上的“触发全部续期”仍只处理 Katabump 账号。
+
+本版启用后，GitHub 接受签到派发时会在 KV 的 `checkin:<项目 ID>` 记录最近派发时间；该字段表示任务已提交，签到是否成功需查看目标工作流的运行记录。`/schedules?format=json` 保留原有 `schedules` 数组，并增加独立的 `projects` 数组。
+
+旧版的 `AGENTROUTER_GH_PAT` 和 `ANYROUTER_GH_PAT` 可以移除。若需单独安排 AgentRouter 的签到时间，可将同一 Cron 表达式填入 Worker 的触发器与 `AGENTROUTER_CRON`。目标工作流的 `on.schedule` 也会按自己的时间启动，若只由 Cloudflare 调度，在目标工作流移除 `on.schedule` 并保留 `on.workflow_dispatch`。
 
 ━━━━━━━━━━━━━━━━━━━━━━
 ### VPNGate SOCKS5 代理

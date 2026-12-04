@@ -5,6 +5,9 @@ import worker from "../workers.js";
 const DAY = 86400000;
 const ACCOUNT_A = "a".repeat(64);
 const ACCOUNT_B = "b".repeat(64);
+const RENEW_URL = "https://api.github.com/repos/owner/repo/dispatches";
+const AGENTROUTER_URL = "https://api.github.com/repos/karlxu11/AgentRouter-Check-in/actions/workflows/Checkin.yml/dispatches";
+const ANYROUTER_URL = "https://api.github.com/repos/karlxu11/anyrouter-check-in/actions/workflows/checkin.yml/dispatches";
 let env;
 let dispatches;
 
@@ -28,8 +31,8 @@ beforeEach(() => {
   env = { AUTH_KEY: "test-key", GH_PAT: "test-pat", GH_USER: "owner", GH_REPO: "repo", RENEW_KV: memoryKV() };
   dispatches = [];
   mock.method(globalThis, "fetch", async (url, options) => {
-    assert.equal(url, "https://api.github.com/repos/owner/repo/dispatches");
-    dispatches.push(JSON.parse(options.body));
+    assert.ok([RENEW_URL, AGENTROUTER_URL, ANYROUTER_URL].includes(url));
+    if (url === RENEW_URL) dispatches.push(JSON.parse(options.body));
     return new Response(null, { status: 204 });
   });
 });
@@ -60,13 +63,13 @@ async function cron(expression = "12 0 * * *") {
   return results[0]?.value;
 }
 
-test("签到 Cron 使用专用令牌触发指定工作流，无需续期配置", async () => {
-  env = { AGENTROUTER_GH_PAT: "checkin-token", AGENTROUTER_CRON: "45 22 * * *" };
+test("AgentRouter 独立 Cron 使用 GH_PAT，无需续期配置", async () => {
+  env = { GH_PAT: "shared-token", AGENTROUTER_CRON: "45 22 * * *" };
   const fetchMock = globalThis.fetch.mock;
   fetchMock.mockImplementation(async (url, options) => {
-    assert.equal(url, "https://api.github.com/repos/karlxu11/AgentRouter-Check-in/actions/workflows/Checkin.yml/dispatches");
+    assert.equal(url, AGENTROUTER_URL);
     assert.equal(options.method, "POST");
-    assert.equal(options.headers.Authorization, "Bearer checkin-token");
+    assert.equal(options.headers.Authorization, "Bearer shared-token");
     assert.deepEqual(JSON.parse(options.body), { ref: "main" });
     return new Response(null, { status: 204 });
   });
@@ -74,13 +77,13 @@ test("签到 Cron 使用专用令牌触发指定工作流，无需续期配置",
   assert.equal(fetchMock.callCount(), 1);
 });
 
-test("默认共用 08:12 Cron，每天签到且仅续期到期账号", async () => {
-  env.AGENTROUTER_GH_PAT = "checkin-token";
+test("08:12 共用 Cron 和 GH_PAT，每天签到且仅续期到期账号", async () => {
+  env.GH_PAT = "  shared-token  ";
   await saveSchedule(ACCOUNT_A, "2026-11-04T00:12:00.000Z");
   await saveSchedule(ACCOUNT_B, "2026-11-10T00:12:00.000Z");
   const calls = [];
   globalThis.fetch.mock.mockImplementation(async (url, options) => {
-    calls.push({ url, payload: JSON.parse(options.body) });
+    calls.push({ url, method: options.method, authorization: options.headers.Authorization, payload: JSON.parse(options.body) });
     return new Response(null, { status: 204 });
   });
 
@@ -88,38 +91,60 @@ test("默认共用 08:12 Cron，每天签到且仅续期到期账号", async () 
   assert.equal(calls.length, 0);
 
   assert.equal((await cron()).dispatched, 1);
-  assert.deepEqual(calls.filter(call => call.url.endsWith("/repo/dispatches")).map(call => call.payload), [
+  assert.deepEqual(calls.filter(call => call.url === RENEW_URL).map(call => call.payload), [
     { event_type: "cf_timer", client_payload: { account_ids: [ACCOUNT_A] } },
   ]);
-  assert.equal(calls.filter(call => call.url.includes("/Checkin.yml/")).length, 1);
+  for (const url of [AGENTROUTER_URL, ANYROUTER_URL]) {
+    assert.deepEqual(calls.filter(call => call.url === url), [{
+      url, method: "POST", authorization: "Bearer shared-token", payload: { ref: "main" },
+    }]);
+  }
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.authorization === "Bearer shared-token"));
 
   await saveSchedule(ACCOUNT_A, "2026-11-07T00:12:00.000Z");
   mock.timers.tick(DAY);
   assert.equal((await cron()).dispatched, 0);
-  assert.equal(calls.filter(call => call.url.includes("/Checkin.yml/")).length, 2);
+  assert.deepEqual(calls.slice(3).map(call => call.url).sort(), [AGENTROUTER_URL, ANYROUTER_URL]);
 });
 
-test("签到时间可配置，续期 Cron 仍只派发到期账号", async () => {
+test("AnyRouter 派发失败时，AgentRouter 和 Katabump 仍各自派发", async () => {
+  await saveSchedule(ACCOUNT_A, "2026-11-04T00:12:00.000Z");
+  const successfulRequests = [];
+  globalThis.fetch.mock.mockImplementation(async url => {
+    if (url.includes("/anyrouter-check-in/")) return new Response("Forbidden", { status: 403 });
+    successfulRequests.push(url);
+    return new Response(null, { status: 204 });
+  });
+
+  await assert.rejects(cron(), /AnyRouter 签到派发失败: GitHub 触发失败 \(403\)/);
+  assert.equal(successfulRequests.length, 2);
+  assert.ok(successfulRequests.some(url => url.includes("/AgentRouter-Check-in/")));
+  assert.ok(await env.RENEW_KV.get(`dispatch:2026-11-04:${ACCOUNT_A}`));
+});
+
+test("AgentRouter 时间可单独配置，08:12 派发 AnyRouter 和到期续期账号", async () => {
   env.AGENTROUTER_CRON = "30 1 * * *";
-  env.AGENTROUTER_GH_PAT = "checkin-token";
   await saveSchedule(ACCOUNT_A, "2026-11-03T00:12:00.000Z");
   assert.equal((await cron()).dispatched, 1);
   assert.deepEqual(dispatches, [{ event_type: "cf_timer", client_payload: { account_ids: [ACCOUNT_A] } }]);
 
   const fetchMock = globalThis.fetch.mock;
+  assert.deepEqual(fetchMock.calls.map(call => call.arguments[0]).sort(), [RENEW_URL, ANYROUTER_URL].sort());
   fetchMock.mockImplementation(async () => Response.json({ workflow_run_id: 1 }));
   await cron(env.AGENTROUTER_CRON);
-  assert.equal(fetchMock.callCount(), 2);
-  assert.match(fetchMock.calls[1].arguments[0], /\/actions\/workflows\/Checkin\.yml\/dispatches$/);
+  assert.equal(fetchMock.callCount(), 3);
+  assert.equal(fetchMock.calls[2].arguments[0], AGENTROUTER_URL);
 });
 
 test("签到令牌缺失或 GitHub 拒绝派发时，Cron 报告失败", async () => {
   env.AGENTROUTER_CRON = "45 22 * * *";
-  await assert.rejects(cron("45 22 * * *"), /AGENTROUTER_GH_PAT/);
+  delete env.GH_PAT;
+  await assert.rejects(cron("45 22 * * *"), /GH_PAT/);
   assert.equal(globalThis.fetch.mock.callCount(), 0);
 
   delete env.AGENTROUTER_CRON;
-  env.AGENTROUTER_GH_PAT = "checkin-token";
+  env.GH_PAT = "shared-token";
   await saveSchedule(ACCOUNT_A, "2026-11-04T00:12:00.000Z");
   globalThis.fetch.mock.mockImplementation(async url => {
     return url.includes("/Checkin.yml/")
@@ -128,6 +153,72 @@ test("签到令牌缺失或 GitHub 拒绝派发时，Cron 报告失败", async (
   });
   await assert.rejects(cron(), /GitHub 触发失败 \(403\)/);
   assert.ok(await env.RENEW_KV.get(`dispatch:2026-11-04:${ACCOUNT_A}`));
+});
+
+test("签到项目始终出现在页面和 JSON 中，不依赖续期账号 KV 初始化", async () => {
+  const data = await (await request("/schedules")).json();
+  assert.deepEqual(data.schedules, []);
+  assert.deepEqual(data.projects.map(project => [project.id, project.daily_time, project.next_trigger_at]), [
+    ["agentrouter", "08:12", "2026-11-05T00:12:00.000Z"],
+    ["anyrouter", "08:12", "2026-11-05T00:12:00.000Z"],
+  ]);
+  const html = await (await browserRequest()).text();
+  assert.match(html, /每日签到项目/);
+  assert.match(html, /data-project-card="agentrouter"/);
+  assert.match(html, /data-project-card="anyrouter"/);
+  assert.match(html, /立即触发 AgentRouter 签到/);
+  assert.match(html, /立即触发 AnyRouter 签到/);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+  assert.equal(env.RENEW_KV.data.size, 0);
+});
+
+test("页面显示 AgentRouter 独立 Cron 的北京时间，复杂 Cron 不编造下次执行时间", async () => {
+  env.AGENTROUTER_CRON = "45 22 * * *";
+  let data = await (await request("/schedules")).json();
+  assert.equal(data.projects[0].daily_time, "06:45");
+  assert.equal(data.projects[0].next_trigger_at, "2026-11-04T22:45:00.000Z");
+  env.AGENTROUTER_CRON = "0 */6 * * *";
+  data = await (await request("/schedules")).json();
+  assert.equal(data.projects[0].daily_time, null);
+  assert.equal(data.projects[0].next_trigger_at, null);
+  assert.equal(data.projects[0].cron, "0 */6 * * *");
+  assert.equal(data.projects[1].daily_time, "08:12");
+});
+
+test("手动签到只派发指定项目，记录真实派发时间并保留续期计划", async () => {
+  await saveSchedule(ACCOUNT_A, "2026-11-06T00:12:00.000Z");
+  const before = await env.RENEW_KV.get(`schedule:${ACCOUNT_A}`);
+  for (const [project_id, url] of [["agentrouter", AGENTROUTER_URL], ["anyrouter", ANYROUTER_URL]]) {
+    const response = await request("/trigger", { project_id });
+    assert.equal(response.status, 202);
+    assert.equal((await response.json()).dispatched, 1);
+    const call = globalThis.fetch.mock.calls.at(-1);
+    assert.equal(call.arguments[0], url);
+    assert.deepEqual(JSON.parse(call.arguments[1].body), { ref: "main" });
+  }
+  assert.equal(dispatches.length, 0);
+  assert.equal(await env.RENEW_KV.get(`schedule:${ACCOUNT_A}`), before);
+  const projects = (await (await request("/schedules")).json()).projects;
+  assert.ok(projects.every(project => project.last_dispatched_at === "2026-11-04T04:00:00.000Z"));
+  assert.ok(projects.every(project => !JSON.stringify(project).includes("test-pat")));
+});
+
+test("无效签到项目和混合触发请求不会回退为触发全部续期", async () => {
+  for (const project_id of [null, "", "missing", [], {}]) {
+    assert.equal((await request("/trigger", { project_id })).status, 404);
+  }
+  assert.equal((await request("/trigger", { project_id: "agentrouter", account_id: ACCOUNT_A })).status, 400);
+  assert.equal(globalThis.fetch.mock.callCount(), 0);
+});
+
+test("签到派发失败不产生成功记录，记录写入失败不误报已接受的派发失败", async () => {
+  globalThis.fetch.mock.mockImplementation(async () => new Response("Forbidden", { status: 403 }));
+  assert.equal((await request("/trigger", { project_id: "anyrouter" })).status, 500);
+  assert.equal(await env.RENEW_KV.get("checkin:anyrouter"), null);
+  globalThis.fetch.mock.mockImplementation(async () => new Response(null, { status: 204 }));
+  env.RENEW_KV.put = async () => { throw new Error("KV unavailable"); };
+  assert.equal((await request("/trigger", { project_id: "anyrouter" })).status, 202);
+  assert.equal(globalThis.fetch.mock.callCount(), 2);
 });
 
 test("不同账号独立调度，仍不可续期时次日重试，Actions 更新日期后等待", async () => {
