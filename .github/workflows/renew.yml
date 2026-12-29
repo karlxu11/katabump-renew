@@ -27,47 +27,51 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-        pip install seleniumbase requests
+        pip install seleniumbase 'requests[socks]' pyyaml
         seleniumbase install chromedriver
 
-    - name: 📥 准备 VPNGate SOCKS 服务
-      id: prepare_vpngate
-      continue-on-error: true
+    - name: 📥 下载 sing-box
       env:
-        VPNGATE_TO_SOCKS_REF: 337dbaffbfdf69df65f0fc8bdcf6517e45ca18db
+        SING_BOX_VERSION: '1.11.15'
       run: |
         set -euo pipefail
-        git clone --no-checkout --filter=blob:none https://github.com/shenyanshu/vpngate-to-socks.git vpngate-to-socks
-        git -C vpngate-to-socks fetch --depth 1 origin "$VPNGATE_TO_SOCKS_REF"
-        git -C vpngate-to-socks checkout --detach "$VPNGATE_TO_SOCKS_REF"
-        git -C vpngate-to-socks apply "$GITHUB_WORKSPACE/.github/vpngate-selection.patch"
+        curl -fsSL -o /tmp/sing-box.tar.gz \
+          "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+        tar -xzf /tmp/sing-box.tar.gz -C /tmp
+        install -m 0755 "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" /tmp/sing-box
+        /tmp/sing-box version
 
-    - name: 🚇 启动 VPNGate SOCKS5 代理
-      id: start_vpngate
-      if: steps.prepare_vpngate.outcome == 'success'
-      continue-on-error: true
+    - name: 🚇 选 UR 家宽节点并启动本地 SOCKS
       env:
-        VPNGATE_COUNTRY: JP
-        VPNGATE_EXCLUDE_KEYWORD: public
+        UR_SUB_URL: ${{ secrets.UR_SUB_URL }}
       run: |
         set -euo pipefail
-        docker compose -p katabump-vpngate \
-          -f .github/vpngate-compose.yml \
-          up --build -d
-
-    - name: 🔎 等待 VPNGate 节点连接
-      env:
-        VPNGATE_WAIT_SECONDS: '300'
-      run: |
-        set -euo pipefail
-        if [ "${{ steps.start_vpngate.outcome }}" = "success" ] && python3 scripts/wait_for_vpngate.py; then
-          echo "IS_PROXY=true" >> "$GITHUB_ENV"
-          echo "PROXY_SERVER=socks5://127.0.0.1:10080" >> "$GITHUB_ENV"
-        else
-          echo "::warning::VPNGate 未建立可用连接，将使用直连继续执行续期脚本。"
+        if [ -z "${UR_SUB_URL:-}" ]; then
+          echo "::warning::未配置 UR_SUB_URL Secret，将使用直连继续执行续期脚本。"
           echo "IS_PROXY=false" >> "$GITHUB_ENV"
           echo "PROXY_SERVER=" >> "$GITHUB_ENV"
+          exit 0
         fi
+        if python3 pick_ur.py; then
+          nohup /tmp/sing-box run -c singbox.json > singbox.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -s --max-time 10 --socks5-hostname 127.0.0.1:10081 \
+                 "http://ip-api.com/json/?fields=status,countryCode,isp,query,hosting"; then
+              echo
+              echo "UR 家宽 SOCKS 已就绪"
+              echo "IS_PROXY=true" >> "$GITHUB_ENV"
+              echo "PROXY_SERVER=socks5://127.0.0.1:10081" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::warning::sing-box 本地 SOCKS 未就绪，将使用直连继续执行续期脚本。"
+          cat singbox.log || true
+        else
+          echo "::warning::UR 节点均不可用，将使用直连继续执行续期脚本。"
+        fi
+        echo "IS_PROXY=false" >> "$GITHUB_ENV"
+        echo "PROXY_SERVER=" >> "$GITHUB_ENV"
 
     - name: 🚀 运行续期脚本
       env:
@@ -85,17 +89,16 @@ jobs:
         xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
           python3 app.py 2>&1 | tee renew.log
 
-    - name: 🧾 输出 VPNGate 服务日志
+    - name: 🧾 输出 sing-box 日志
       if: always()
       run: |
-        docker compose -p katabump-vpngate \
-          -f .github/vpngate-compose.yml logs --tail=160 || true
+        tail -n 160 singbox.log || true
 
-    - name: 🛑 停止 VPNGate SOCKS5 代理
+    - name: 🧽 清理进程和临时文件
       if: always()
       run: |
-        docker compose -p katabump-vpngate \
-          -f .github/vpngate-compose.yml down --remove-orphans || true
+        pkill -f 'sing-box run' || true
+        rm -f singbox.json .proxy_env
 
     - name: 🧹 清理旧的工作流运行记录
       if: always()
